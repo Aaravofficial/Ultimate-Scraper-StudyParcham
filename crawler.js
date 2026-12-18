@@ -492,6 +492,10 @@
       ? `${batchShort}  ${finalSubCode}  ${teacherCode}  ${chapCode} ${lecNum}  ${rangeStr}｜${uploadDateTilde}`
       : `${batchShort}  ${finalSubCode}  ${teacherCode}  ${chapCode} ${lecNum} ｜ ${uploadDateTilde}`;
 
+    if (meta.isPdfNotes) {
+      return `/s1 ${streamUrl} -n itz arv  ${namingTail}  NOTES.pdf`;
+    }
+
     return `/s ${streamUrl} -n itz arv  ${namingTail}`;
   }
 
@@ -512,11 +516,13 @@
       ...extraMeta
     });
     const subHtml = `<b>Subject     :     ${escapeHtml(subject || "General")}</b>`;
+    const typeLine = extraMeta.isPdfNotes ? `\n\n<b><i>Type     :     Class Notes (PDF)</i></b>` : "";
 
     const detailsBlockquote =
       `<blockquote>` +
-      `<b><i>Title     :     ${escapeHtml(title || "Lecture")}</i></b>\n\n` +
-      `<b><i>Date Uploaded     :     ${escapeHtml(date || "N/A")}</i></b>\n\n` +
+      `<b><i>Title     :     ${escapeHtml(title || "Lecture")}</i></b>` +
+      typeLine +
+      `\n\n<b><i>Date Uploaded     :     ${escapeHtml(date || "N/A")}</i></b>\n\n` +
       `<b><i>Time Uploaded     :     ${escapeHtml(time || "N/A")}</i></b>` +
       `</blockquote>`;
 
@@ -1483,8 +1489,16 @@
   }
 
 
+  let isCapturingPdfUrl = false;
+  let latestCapturedPdfUrl = "";
+
   const origWindowOpen = window.open.bind(window);
   window.open = function (url, target, features) {
+    if (typeof url === "string" && isCapturingPdfUrl) {
+      latestCapturedPdfUrl = url.trim();
+      log(`[PDF-OPEN-INTERCEPTED] ${latestCapturedPdfUrl}`);
+      return null;
+    }
     if (typeof url === "string" && url.includes("downloader")) {
       latestDownloaderUrl = url;
       updateMiniScreen("Mini downloader loading", "/downloader", "Same-tab mini view");
@@ -1499,12 +1513,167 @@
     "click",
     (e) => {
       const a = e.target.closest?.("a[href]");
-      if (a && a.href && a.href.includes("downloader")) {
+      if (!a || !a.href) return;
+      if (isCapturingPdfUrl) {
+        latestCapturedPdfUrl = a.href.trim();
+        log(`[PDF-LINK-INTERCEPTED] ${latestCapturedPdfUrl}`);
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (a.href.includes("downloader")) {
         latestDownloaderUrl = a.href;
       }
     },
     true
   );
+
+  function closeNotesModalSafely() {
+    if (typeof window.closeModal === "function") {
+      try {
+        window.closeModal("notes-modal");
+        return;
+      } catch (_) {}
+    }
+    const modal = document.getElementById("notes-modal");
+    const closeBtn = modal?.querySelector(".sheet-close");
+    if (closeBtn) {
+      try { closeBtn.click(); } catch (_) {}
+    }
+    if (modal) modal.classList.remove("active");
+  }
+
+  async function extractAndSendNotesPdfs(lectureCard, item, index, total) {
+    if (!lectureCard) return;
+
+    const notesBtn = Array.from(
+      lectureCard.querySelectorAll(".btn-notes, button, a")
+    ).find(
+      (el) =>
+        isVisible(el) &&
+        (el.classList.contains("btn-notes") || /\bnotes\b/i.test((el.innerText || "").trim()))
+    );
+
+    if (!notesBtn) {
+      log(`[NOTES-SKIP] No Notes button found on "${item.title}".`);
+      return;
+    }
+
+    log(`Step 5.5: Opening Notes modal for "${item.title}"...`);
+    updateMiniScreen("Opening Notes...", "#notes-modal", item.title.slice(0, 35));
+    try { notesBtn.scrollIntoView({ behavior: "instant", block: "center" }); } catch (_) {}
+    notesBtn.click();
+
+    // Dynamic wait for modal + content to finish rendering (adapts to slow/fast data)
+    const rows = await waitFor(
+      () => {
+        const modal = document.getElementById("notes-modal");
+        const content = document.getElementById("notes-modal-content");
+        if (!modal || !modal.classList.contains("active")) {
+          return "DIAG:Waiting for #notes-modal to open";
+        }
+        if (hasLoadingSpinner(modal)) {
+          return "DIAG:Spinner inside #notes-modal";
+        }
+        const foundRows = Array.from(content?.querySelectorAll(".resource-row") || []).filter(isVisible);
+        if (foundRows.length === 0) {
+          const txt = norm(content?.innerText || "");
+          if (txt.includes("no notes") || txt.includes("not available") || txt.includes("no attachments")) {
+            return "EMPTY";
+          }
+          return "DIAG:Waiting for .resource-row items in #notes-modal";
+        }
+        return foundRows;
+      },
+      { timeout: 25000, interval: 220, label: `Notes modal for "${item.title}"`, progressEveryMs: 3500 }
+    ).catch((err) => {
+      log(`[NOTES-TIMEOUT] ${err.message}`);
+      return [];
+    });
+
+    if (rows === "EMPTY" || !Array.isArray(rows) || rows.length === 0) {
+      log(`[NOTES-NONE] No PDF attachments found for "${item.title}".`);
+      closeNotesModalSafely();
+      await sleep(250);
+      return;
+    }
+
+    // Filter strictly to PDF "View" buttons (skips Quiz "Attempt" rows)
+    const pdfTargets = [];
+    for (const row of rows) {
+      const viewBtn = row.querySelector(".btn-view-pdf");
+      if (!viewBtn || !isVisible(viewBtn)) continue;
+      const rowTitle = (row.querySelector(".resource-title")?.innerText || item.title || "Class Notes")
+        .replace(/\s+/g, " ")
+        .trim();
+      pdfTargets.push({ row, viewBtn, rowTitle });
+    }
+
+    if (pdfTargets.length === 0) {
+      log(`[NOTES-ONLY-QUIZ] No PDF View button found (skipped Quiz/Attempt rows).`);
+      closeNotesModalSafely();
+      await sleep(250);
+      return;
+    }
+
+    for (let p = 0; p < pdfTargets.length; p++) {
+      const { viewBtn, rowTitle } = pdfTargets[p];
+      latestCapturedPdfUrl = "";
+      isCapturingPdfUrl = true;
+
+      try {
+        // Check inline anchor href first in case it's a direct link
+        const directHref = viewBtn.getAttribute("href") || viewBtn.closest("a[href]")?.href || "";
+        if (directHref && /^https?:\/\//i.test(directHref)) {
+          latestCapturedPdfUrl = directHref.trim();
+        } else {
+          viewBtn.click();
+          await waitFor(
+            () => latestCapturedPdfUrl || "DIAG:Waiting for PDF URL intercept",
+            { timeout: 10000, interval: 150, label: `PDF URL "${rowTitle}"`, progressEveryMs: 3000 }
+          ).catch(() => "");
+        }
+      } finally {
+        isCapturingPdfUrl = false;
+      }
+
+      const pdfUrl = latestCapturedPdfUrl;
+      if (!pdfUrl) {
+        log(`[NOTES-MISS] Could not capture PDF URL for "${rowTitle}".`);
+        continue;
+      }
+
+      setVaultStatus("PDF CAPTURED", rowTitle, pdfUrl, "PDF link ready", "#notes-modal", `${p + 1}/${pdfTargets.length}`);
+      if (sentUrls.has(pdfUrl)) {
+        log(`[NOTES-DUP] Duplicate PDF skipped: ${pdfUrl}`);
+        continue;
+      }
+
+      const extraMeta = {
+        chapterCode: currentChapterCode,
+        lectureNo: extractLectureNumber(item.title, index + 1),
+        index,
+        contextText: `${item.title} ${lastMatchedChapterText}`,
+        isPdfNotes: true
+      };
+      const pdfCmd = buildTgCommandText(pdfUrl, extraMeta);
+      const pdfMsg = formatTgMessage(rowTitle, item.subject, pdfUrl, item.date, item.time, extraMeta);
+      const ok = await sendTelegram(pdfMsg, { parseMode: "HTML" });
+      if (ok) {
+        sentUrls.add(pdfUrl);
+        log(`[NOTES-SENT] ${pdfCmd}`);
+      }
+    }
+
+    closeNotesModalSafely();
+    await waitFor(
+      () => {
+        const modal = document.getElementById("notes-modal");
+        return !modal || !modal.classList.contains("active") ? true : "DIAG:Closing #notes-modal";
+      },
+      { timeout: 5000, interval: 150, label: "Close Notes modal" }
+    ).catch(() => {});
+  }
 
 
   async function processLecture(item, index, total) {
@@ -1630,6 +1799,8 @@
       setVaultStatus("NO_URL", item.title, "Downloader URL not captured", "URL missing", "#content-view");
       log("Warning  :  Downloader  URL  Not  Captured  .");
     }
+
+    await extractAndSendNotesPdfs(target.card, item, index, total);
 
     log("Step - 6  :  Returning  To  Study  View   🕊️  .......");
     await ensureStudyViewWithAllClasses();
