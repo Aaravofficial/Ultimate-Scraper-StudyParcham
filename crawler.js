@@ -1250,6 +1250,47 @@
     return settled;
   }
 
+  function scoreLectureCardMatch(cardText, queryTitle) {
+    const cNorm = norm(cardText);
+    const qNorm = norm(queryTitle);
+    if (!cNorm || !qNorm) return 0;
+
+    // 1. Exact full title contained in card
+    if (cNorm.includes(qNorm)) return 5000 + qNorm.length;
+
+    // 2. Match the specific topic part after ":" (e.g. "Sangharsh Assignment Discussion 01" or "PhD on Gauss law")
+    const qParts = String(queryTitle || "").split(":");
+    const topicPart = qParts.length > 1 ? norm(qParts.slice(1).join(" ")) : "";
+    let score = 0;
+    if (topicPart && topicPart.length >= 4 && cNorm.includes(topicPart)) {
+      score += 2500;
+    }
+
+    // 3. Keyword overlap ratio across full title
+    const qWords = [...new Set(keywords(queryTitle))];
+    if (qWords.length > 0) {
+      let hits = 0;
+      for (const w of qWords) {
+        if (cNorm.includes(w)) hits++;
+      }
+      score += Math.round((hits / qWords.length) * 1000) + hits * 40;
+    }
+
+    // 4. Match lecture/assignment numbers (e.g. "01", "13", "09")
+    const qNums = (String(queryTitle || "").match(/\b\d+\b/g) || []).map((n) => String(parseInt(n, 10)));
+    const cNums = new Set((String(cardText || "").match(/\b\d+\b/g) || []).map((n) => String(parseInt(n, 10))));
+    if (qNums.length > 0) {
+      let numHits = 0;
+      for (const n of qNums) {
+        if (cNums.has(n)) numHits++;
+      }
+      score += numHits * 200;
+      if (numHits === 0) score -= 250;
+    }
+
+    return score;
+  }
+
   function findLectureDownloadTarget(lectureTitle) {
     const viewEl = document.getElementById("content-view") || getActiveViewEl();
     if (!viewEl || !isViewOpen("#content-view")) return { error: "#content-view not active" };
@@ -1262,15 +1303,15 @@
     let bestScore = 0;
 
     for (const card of cards) {
-      const sc = scoreMatch(card.innerText || "", lectureTitle);
+      const sc = scoreLectureCardMatch(card.innerText || "", lectureTitle);
       if (sc > bestScore) {
         bestScore = sc;
         bestCard = card;
       }
     }
 
-    if (!bestCard || bestScore < 100) {
-      return { error: `No match for "${lectureTitle}"` };
+    if (!bestCard || bestScore < 450) {
+      return { error: `No strong match for "${lectureTitle}" (best score ${bestScore})` };
     }
 
     const dlLink = bestCard.querySelector("a[href*='downloader'], a[href*='videoId']");
@@ -1281,7 +1322,7 @@
 
     return { error: "Download button missing" };
   }
-
+  
 
   function findSignedM3u8FromPerformance() {
     try {
@@ -1650,10 +1691,13 @@
       }
 
       const extraMeta = {
+        title: item.title,
+        subject: item.subject,
+        date: item.date,
         chapterCode: currentChapterCode,
         lectureNo: extractLectureNumber(item.title, index + 1),
         index,
-        contextText: `${item.title} ${lastMatchedChapterText}`,
+        contextText: `${item.subject} ${item.title} ${lastMatchedChapterText}`,
         isPdfNotes: true
       };
       const pdfCmd = buildTgCommandText(pdfUrl, extraMeta);
@@ -1779,10 +1823,13 @@
       if (!sentUrls.has(cleaned)) {
         if (isOnStudyViewReady()) detectBatchNameFromStudyView();
         const extraMeta = {
+          title: item.title,
+          subject: item.subject,
+          date: item.date,
           chapterCode: currentChapterCode,
           lectureNo: extractLectureNumber(item.title, index + 1),
           index,
-          contextText: `${item.title} ${lastMatchedChapterText}`
+          contextText: `${item.subject} ${item.title} ${lastMatchedChapterText}`
         };
         const tgCmd = buildTgCommandText(cleaned, extraMeta);
         const tgMsg = formatTgMessage(item.title, item.subject, cleaned, item.date, item.time, extraMeta);
